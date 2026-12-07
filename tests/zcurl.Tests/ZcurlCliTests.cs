@@ -129,6 +129,115 @@ public class ZcurlCliTests
         Assert.NotNull(ZcurlCli.Parse(["--profile"]).Fatal);
     }
 
+    [Fact]
+    public void Parse_FormOption_IsCaptured_AndExclusiveWithBodySources()
+    {
+        var o = ZcurlCli.Parse(["POST", "http://h/x", "--form", "a=1", "--form", "f=@c.txt"]);
+        Assert.Null(o.Fatal);
+        Assert.Equal(["a=1", "f=@c.txt"], o.Forms);
+
+        Assert.NotNull(ZcurlCli.Parse(["POST", "http://h/x", "--form", "a=1", "--body-env", "B"]).Fatal);
+        Assert.NotNull(ZcurlCli.Parse(["POST", "http://h/x", "--form", "a=1", "--body-file", "f.json"]).Fatal);
+        Assert.NotNull(ZcurlCli.Parse(["--form"]).Fatal);                    // 缺取值
+    }
+
+    // ---------- multipart（--form）纯逻辑 ----------
+
+    [Theory]
+    [InlineData("a=1", "a", "1", null)]
+    [InlineData("a=%E4%B8%AD%E6%96%87", "a", "中文", null)]
+    [InlineData("f=@c.txt", "f", null, "c.txt")]
+    [InlineData("f=@c.txt;type=text/plain", "f", null, "c.txt")]
+    [InlineData("f=@c.txt;type=text/plain;filename=ren.txt", "f", null, "c.txt")]
+    [InlineData("  name =  hello  ", "name", "hello", null)]
+    public void ParseFormSpec_TextAndFile(string spec, string name, string? value, string? file)
+    {
+        var (n, v, fp, _, _, err) = ZcurlCli.ParseFormSpec(spec);
+        Assert.Null(err);
+        Assert.Equal(name, n);
+        Assert.Equal(value, v);
+        Assert.Equal(file, fp);
+    }
+
+    [Theory]
+    [InlineData("noequals")]
+    [InlineData("=v")]
+    [InlineData("a=")]
+    [InlineData("a=@")]
+    [InlineData("a=1;bogus=x")]
+    [InlineData("f=@x;bogus")]
+    public void ParseFormSpec_Bad_ReturnsError(string spec)
+        => Assert.NotNull(ZcurlCli.ParseFormSpec(spec).Error);
+
+    [Fact]
+    public void ParseFormSpec_FileWithModifiers_ResolvesTypeAndFilename()
+    {
+        var (n, v, fp, type, fn, err) = ZcurlCli.ParseFormSpec("pic=@%E5%9B%BE.png;type=image/png;filename=my.png");
+        Assert.Null(err);
+        Assert.Equal("pic", n);
+        Assert.Null(v);
+        Assert.Equal("图.png", fp);
+        Assert.Equal("image/png", type);
+        Assert.Equal("my.png", fn);
+    }
+
+    [Fact]
+    public void BuildFormParts_StatsFiles_AndKeepsOrder()
+    {
+        var (boundary, parts, err) = ZcurlCli.BuildFormParts(
+            ["a=1", "f=@c.txt;type=text/plain", "b=2"],
+            path => path == "c.txt" ? (7L, (string?)null) : (0L, $"no such file {path}"));
+        Assert.Null(err);
+        Assert.Equal(3, parts.Count);
+        Assert.Equal(("a", "1"), (parts[0].Name, parts[0].Value));
+        Assert.Equal("c.txt", parts[1].FilePath);
+        Assert.Equal(7L, parts[1].Size);
+        Assert.Equal("text/plain", parts[1].FileType);
+        Assert.Equal("c.txt", parts[1].FileName);
+        Assert.Equal(("b", "2"), (parts[2].Name, parts[2].Value));
+        Assert.StartsWith("----zcurl", boundary, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void BuildFormParts_FileStatError_ReturnsError()
+    {
+        var (_, _, err) = ZcurlCli.BuildFormParts(["f=@missing.bin"], _ => (0L, "读取 --form 文件失败 missing.bin: boom"));
+        Assert.NotNull(err);
+        Assert.Contains("missing.bin", err, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ComputeFormLength_MatchesManualConcatenation()
+    {
+        var (boundary, parts, _) = ZcurlCli.BuildFormParts(
+            ["a=中文", "f=@c.bin;type=application/octet-stream"],
+            path => path == "c.bin" ? (5L, (string?)null) : (0L, "x"));
+        long len = ZcurlCli.ComputeFormLength(boundary, parts);
+
+        // 手工拼接验证：头1 + "中文"UTF-8 + 头2 + 5字节 + 结束边界
+        var sb = new StringBuilder();
+        sb.Append("--").Append(boundary).Append("\r\n");
+        sb.Append("Content-Disposition: form-data; name=\"a\"\r\n\r\n");
+        sb.Append("中文");
+        sb.Append("--").Append(boundary).Append("\r\n");
+        sb.Append("Content-Disposition: form-data; name=\"f\"; filename=\"c.bin\"\r\n");
+        sb.Append("Content-Type: application/octet-stream\r\n\r\n");
+        sb.Append("-----");
+        sb.Append("--").Append(boundary).Append("--\r\n");
+        Assert.Equal(Encoding.UTF8.GetByteCount(sb.ToString()), len);
+    }
+
+    [Theory]
+    [InlineData("a.txt", "text/plain")]
+    [InlineData("a.JSON", "application/json")]
+    [InlineData("a.png", "image/png")]
+    [InlineData("a.unknown", "application/octet-stream")]
+    [InlineData("noext", "application/octet-stream")]
+    public void GuessContentType_KnownAndFallback(string path, string expected)
+        => Assert.Equal(expected, ZcurlCli.GuessContentType(path));
+
+
+
     [Theory]
     [InlineData("--timeout", "0")]
     [InlineData("--timeout", "-5")]

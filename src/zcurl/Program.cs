@@ -163,7 +163,20 @@ async Task<int> SendAsync(string method, string url, string? key, ReadOnlyMemory
         if (n.Equals("Accept", StringComparison.OrdinalIgnoreCase)) userAccept = true;
     }
 
-    if (body.Length > 0 || userCt)
+    if (o.Forms.Count > 0)
+    {
+        if (userCt)
+            return Fail("--form 与 -H Content-Type 互斥：multipart 的 Content-Type（含 boundary）由 zcurl 生成");
+
+        var (boundary, parts, ferr) = ZcurlCli.BuildFormParts(o.Forms, path =>
+        {
+            try { return (new FileInfo(path).Length, (string?)null); }
+            catch (Exception ex) { return (0L, $"读取 --form 文件失败 {path}: {ex.Message}"); }
+        });
+        if (ferr is not null) return Fail(ferr);
+        req.Content = new FormBodyContent(boundary, parts);
+    }
+    else if (body.Length > 0 || userCt)
     {
         var content = new ReadOnlyMemoryContent(body);
         if (!userCt) content.Headers.TryAddWithoutValidation("Content-Type", "application/json");
@@ -272,8 +285,13 @@ switch (opt.Sub)
             return Fail($"URL 必须以 http:// 或 https:// 开头: {url}");
         string? key = opt.Key ?? (opt.Pos.Count > 2 ? opt.Pos[2] : ZcurlCli.KeyFor(opt, false));
 
-        var (body, kind, err) = await ReadBodyAsync(opt);
-        if (err is not null) return Fail(err);
+        ReadOnlyMemory<byte> body = default;
+        if (opt.Forms.Count == 0)
+        {
+            var (b, _, berr) = await ReadBodyAsync(opt);
+            if (berr is not null) return Fail(berr);
+            body = b;
+        }
         return await SendAsync(method, url, key, body, opt);
     }
 
@@ -387,6 +405,9 @@ internal static class Usage
         选项
           --body-env NAME   body 取自环境变量（宽字符；PowerShell 零配置首选；未设置即报错）
           --body-file FILE  body 取自文件字节（与 --body-env 互斥；路径可百分号编码；大载荷首选，绕开环境变量 32KB 上限）
+          --form SPEC       multipart/form-data 字段（可重复，原始模式用；与 --body-env/--body-file 互斥）
+                            name=value 文本字段｜name=@path[;type=MIME][;filename=NAME] 文件字段
+                            值/路径/修饰可百分号编码；中文文件名自动 UTF-8；缺省 type 按扩展名猜、filename 取路径文件名
           --profile APP     自动发现 base/key：%LOCALAPPDATA%\Puppet.AppAgents\APP.*.json（解析成功且 pid 存活取最新）
           --timeout MS      请求超时（正整数毫秒；超时 exit 1）
           --expect CODE     期望状态码（100-599）：匹配 exit 0（非 2xx 也算成功），不匹配 exit 1
@@ -408,6 +429,8 @@ internal static class Usage
           invoke   = JSON 数组    printf '%s' '["MoveAction",10,20]' | zcurl invoke <实例> <方法>
           action   = JSON 对象    printf '%s' '{"folderPath":"C:/work"}' | zcurl action <实例> <名>（B 面）
           大载荷用 --body-file f.json（PS 环境变量有 32,767 字符上限）；--body-env 与 --body-file 互斥。
+          上传/表单用 --form（原始模式）：zcurl POST "$URL" --form 'note=中文' --form 'file=@C:/tmp/a.png;type=image/png'
+            文本字段值、文件路径、filename 可百分号编码（中文先 zcurl enc）；文件字节原样读入。
 
         约定
           取值优先级：显式 flag > --profile 档案 > $ZCURL_* 环境变量 > 默认。
@@ -422,4 +445,53 @@ internal static class Usage
           stderr 默认静默（仅 -v 或出错/提示时才有输出），避免 PS 5.1 把状态行当 NativeCommandError。
           退出码 0=2xx 或 --expect 匹配  1=HTTP/网络失败/字段缺失/expect 不匹配/超时  2=用法或编码错误
         """;
+}
+
+/// <summary>multipart/form-data 的流式 HttpContent：头与文本值来自内存，文件字节边读边写，
+/// 不把整个 body 载入内存（大文件峰值 ≈ 单文件大小）。Content-Type 由构造时算好。</summary>
+sealed class FormBodyContent : HttpContent
+{
+    private readonly string _boundary;
+    private readonly IReadOnlyList<ZcurlCli.FormPart> _parts;
+
+    public FormBodyContent(string boundary, IReadOnlyList<ZcurlCli.FormPart> parts)
+    {
+        _boundary = boundary;
+        _parts = parts;
+        Headers.TryAddWithoutValidation("Content-Type",
+            $"multipart/form-data; boundary={boundary}");
+        long len = ZcurlCli.ComputeFormLength(boundary, parts);
+        if (len > 0) Headers.ContentLength = len;
+    }
+
+    protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context)
+        => SerializeToStreamAsyncCore(stream);
+
+    protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context,
+        CancellationToken cancellationToken)
+        => SerializeToStreamAsyncCore(stream, cancellationToken);
+
+    protected override bool TryComputeLength(out long length)
+    {
+        length = ZcurlCli.ComputeFormLength(_boundary, _parts);
+        return true;
+    }
+
+    private async Task SerializeToStreamAsyncCore(Stream stream, CancellationToken ct = default)
+    {
+        foreach (var p in _parts)
+        {
+            byte[] header = Encoding.UTF8.GetBytes(ZcurlCli.FormPartHeader(p, _boundary));
+            await stream.WriteAsync(header, ct);
+            if (p.Value is not null)
+                await stream.WriteAsync(Encoding.UTF8.GetBytes(p.Value), ct);
+            else
+            {
+                await using var fs = new FileStream(p.FilePath!, FileMode.Open, FileAccess.Read,
+                    FileShare.Read, 64 * 1024, FileOptions.Asynchronous);
+                await fs.CopyToAsync(stream, 64 * 1024, ct);
+            }
+        }
+        await stream.WriteAsync(Encoding.UTF8.GetBytes("--" + _boundary + "--\r\n"), ct);
+    }
 }

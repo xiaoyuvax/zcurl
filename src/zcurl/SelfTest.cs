@@ -26,7 +26,7 @@ internal static class SelfTest
         var received = new List<(string Ct, byte[] Body)>();
         var server = Task.Run(async () =>
         {
-            for (int i = 0; i < 3; i++)
+            for (int i = 0; i < 4; i++)
                 received.Add(await HandleAsync(listener));
         });
 
@@ -34,7 +34,16 @@ internal static class SelfTest
         var log = new StringBuilder();
 
         string bodyFile = Path.Combine(Path.GetTempPath(), "zcurl-selftest-body.bin");
+        string formFile = Path.Combine(Path.GetTempPath(), "zcurl-selftest-form.bin");
         try { File.WriteAllBytes(bodyFile, expected); }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"selftest: 写临时文件失败 {ex.Message}");
+            listener.Stop();
+            return 1;
+        }
+        byte[] formPayload = Encoding.UTF8.GetBytes("文件内容-中文\n第二行");
+        try { File.WriteAllBytes(formFile, formPayload); }
         catch (Exception ex)
         {
             Console.Error.WriteLine($"selftest: 写临时文件失败 {ex.Message}");
@@ -48,7 +57,11 @@ internal static class SelfTest
             stdin: null, env: ("ZCURL_SELFTEST_BODY", Payload), log);
         int fileExit = await RunChildAsync(file, prefix, ["POST", url, "--body-file", bodyFile],
             stdin: null, env: null, log);
+        int formExit = await RunChildAsync(file, prefix,
+            ["POST", url, "--form", "note=%E4%B8%AD%E6%96%87%E8%AF%B4%E6%98%8E", "--form", $"file=@{formFile};type=text/plain"],
+            stdin: null, env: null, log);
         try { File.Delete(bodyFile); } catch { /* ignore */ }
+        try { File.Delete(formFile); } catch { /* ignore */ }
 
         try
         {
@@ -67,8 +80,35 @@ internal static class SelfTest
         ok &= Check("stdin 路径", stdinExit, received, 0, expected, log);
         ok &= Check("--body-env 路径", envExit, received, 1, expected, log);
         ok &= Check("--body-file 路径", fileExit, received, 2, expected, log);
-        Console.Error.WriteLine(ok ? "selftest: ALL PASS (3/3)" : "selftest: FAIL");
+        ok &= CheckForm("--form 路径", formExit, received, 3, log);
+        Console.Error.WriteLine(ok ? "selftest: ALL PASS (4/4)" : "selftest: FAIL");
         return ok ? 0 : 1;
+    }
+
+    /// <summary>multipart 校验：Content-Type 是 multipart/form-data；body 内含两段（文本 + 文件字节原样）。</summary>
+    private static bool CheckForm(string label, int exit, List<(string Ct, byte[] Body)> received,
+        int index, StringBuilder log)
+    {
+        if (index >= received.Count)
+        {
+            Console.Error.WriteLine($"selftest: {label} FAIL（服务端只收到 {received.Count} 个请求，期望 {index + 1}）");
+            Console.Error.WriteLine(log.ToString());
+            return false;
+        }
+        var (ct, body) = received[index];
+        string text = Encoding.UTF8.GetString(body);
+        bool okExit = exit == 0;
+        bool okCt = ct.StartsWith("multipart/form-data", StringComparison.OrdinalIgnoreCase);
+        bool okText = text.Contains("name=\"note\"") && text.Contains("中文说明");
+        bool okFile = text.Contains("name=\"file\"; filename=\"zcurl-selftest-form.bin\"")
+            && text.Contains("Content-Type: text/plain")
+            && text.Contains("文件内容-中文\n第二行");
+        bool ok = okExit && okCt && okText && okFile;
+        Console.Error.WriteLine(
+            $"selftest: {label,-16} {(ok ? "PASS" : "FAIL")}  exit={exit} ct={ct} {body.Length}B"
+            + (okCt ? "" : $"（期望 multipart/form-data，收到 {ct}）"));
+        if (!ok) Console.Error.WriteLine(log.ToString());
+        return ok;
     }
 
     private static bool Check(string label, int exit, List<(string Ct, byte[] Body)> received,

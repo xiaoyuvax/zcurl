@@ -6,10 +6,10 @@
 
 ## 下载
 
-单文件 `zcurl.exe`（**4.40 MB**，NativeAOT，无运行时依赖），放进 PATH 即用：
+单文件 `zcurl.exe`（**4.43 MB**，NativeAOT，无运行时依赖），放进 PATH 即用：
 
 ```powershell
- Invoke-WebRequest 'https://github.com/xiaoyuvax/zcurl/releases/download/v0.6.0/zcurl.exe' -OutFile .\zcurl.exe
+ Invoke-WebRequest 'https://github.com/xiaoyuvax/zcurl/releases/download/v0.7.0/zcurl.exe' -OutFile .\zcurl.exe
 .\zcurl.exe selftest                                     # 本地回环自检，不访问外网
 Get-FileHash .\zcurl.exe -Algorithm SHA256               # 与 Release 页 SHA256 比对
 ```
@@ -40,7 +40,9 @@ zcurl 把这些坑全部排除在**工具边界之外**：命令行里出现任�
 
 ```powershell
 dotnet build -c Release                 # 普通编译
-dotnet publish -c Release -r win-x64    # 单文件 AOT exe → src\zcurl\bin\Release\net10.0\win-x64\publish\zcurl.exe（4.40 MB）
+dotnet publish -c Release -r win-x64    # 单文件 AOT exe → src\zcurl\bin\Release\net10.0\win-x64\publish\zcurl.exe（4.43 MB）
+# 注意：MSBuild 判断 NativeAOT 是否跨 OS 依赖环境变量 OS（Windows 上必须是 Windows_NT）；
+# 若在缺 OS 环境变量的 shell（如部分 agent 沙箱）里 publish 会报 Cross-OS native compilation，先 set OS=Windows_NT
 dotnet test                             # 单元测试（纯逻辑，无网络）
 ```
 
@@ -66,7 +68,7 @@ zcurl enc                                stdin → 百分号编码（ASCII 输�
 zcurl selftest                           本地回环字节保真自检（不访问外网）
 ```
 
-选项：`--body-file FILE`（body 取自文件，与 `--body-env` 互斥）、`--body-env NAME`、`--profile APP`（自动发现 base/key）、`--timeout MS`、`--expect CODE`（期望状态码，匹配 exit 0）、`--base URL`、`--key KEY`、`--key-b KEY`、`--field NAME`（只打印响应 JSON 的该字段，支持点路径 `a.b.0.c`）、`-H "Name: Value"`（可重复）、`-q k=v`（可重复，追加 URL query）、`--out FILE`、`-v`、`-h`。
+选项：`--body-file FILE`（body 取自文件，与 `--body-env` 互斥）、`--body-env NAME`、`--form SPEC`（multipart 字段，可重复，与 body 来源互斥，原始模式用）、`--profile APP`（自动发现 base/key）、`--timeout MS`、`--expect CODE`（期望状态码，匹配 exit 0）、`--base URL`、`--key KEY`、`--key-b KEY`、`--field NAME`（只打印响应 JSON 的该字段，支持点路径 `a.b.0.c`）、`-H "Name: Value"`（可重复）、`-q k=v`（可重复，追加 URL query）、`--out FILE`、`-v`、`-h`。
 取值优先级：显式 flag > `--profile` 档案 > `$ZCURL_*` 环境变量 > 默认。子命令基址默认 `http://127.0.0.1:9090`（`--base` 或 `ZCURL_BASE` 覆盖），key 默认 `ZCURL_KEY` / `ZCURL_KEY_B`。
 `--profile APP` 读 `%LOCALAPPDATA%\Puppet.AppAgents\APP.*.json`（解析成功且 pid 存活取最新；全部失效 exit 2 并列出原因），大载荷用 `--body-file`（`--body-env` 受环境块约 32K 字符上限约束）。
 
@@ -118,9 +120,23 @@ zcurl get 'App#1' '%E4%B8%AD%E6%96%87'
 | bash 发中文 JSON | argv 变 GBK | `printf '%s' "$J" \| zcurl ...` |
 | 请求体带换行 | `-d` 会吞 | stdin 字节原样（等价 `--data-binary`） |
 | 响应中文 | 需要改 `[Console]::OutputEncoding` | `--out file` 或直接重定向字节，不改控制台 |
-| 传文件 / multipart | 支持 | **不支持**（v0.3 范围外，用 curl） |
+| 传文件 / multipart | 支持 | `--form 'name=@path'`（可重复；文本字段 `name=value`，文件字段 `name=@path[;type=..;filename=..]`，中文先 `enc`） |
 | 传二进制 body | `--data-binary @-` | stdin 或 `--body-file` 字节原样 |
 | `-X` / `-d` / `--noproxy` 等参数 | 支持 | **不支持**（未知选项 exit 2 + 提示，防止带着 curl 习惯写出静默错的命令） |
+
+### multipart 文件上传（`--form`）
+
+原始模式专用，可重复，与 `--body-env`/`--body-file` 互斥：
+
+```bash
+# 文本字段 + 文件字段（文件名/路径含中文先 enc）
+zcurl POST 'http://127.0.0.1:9090/upload' --form 'note=hello' --form 'file=@C:/tmp/a.png;type=image/png'
+zcurl POST 'http://h/upload' --form 'note=%E4%B8%AD%E6%96%87' --form 'file=@%E5%9B%BE.png;filename=renamed.png'
+```
+
+- 文件字节**原样**流式读入（不整份进内存）；`type` 缺省按扩展名猜，`filename` 缺省取路径文件名。
+- 不能与 `-H 'Content-Type: ...'` 同用：boundary 由 zcurl 生成。
+- 中文值 / 路径 / filename：先 `printf '%s' '中文' | zcurl enc` 得百分号编码再传入。
 
 ## Puppet.Core 支持
 
@@ -158,7 +174,7 @@ printf '{}' | zcurl POST 'http://127.0.0.1:9090/agent/control?name=MainForm&ctrl
 ## 自检
 
 ```bash
-zcurl selftest     # 起本地回环服务，分别用 stdin、--body-env 与 --body-file 各发一次，比对字节与 Content-Type
+zcurl selftest     # 起本地回环服务，分别用 stdin、--body-env、--body-file 与 --form 各发一次，比对字节与 Content-Type
 ```
 
 ## 字节保真矩阵（实测）
@@ -182,7 +198,7 @@ zcurl selftest     # 起本地回环服务，分别用 stdin、--body-env 与 --
 
 ## 已知边界
 
-- 不支持文件上传 / multipart / cookie jar；代理可选（`--proxy` / `--proxy=URL`，默认直连）。
+- 不支持 cookie jar；代理可选（`--proxy` / `--proxy=URL`，默认直连）。multipart 文件上传用 `--form`（见上），中文文件名/路径先 `zcurl enc`。
 - `--body-env` 值受 Windows 环境块限制（约 32K 字符）；更大的载荷用 stdin 或 `--body-file`。
 - PS 管道写入会追加 `\r\n` 并可能加 BOM，要精确控制字节就别走 PS 字符串管道。
 - 响应无 `Content-Length`（chunked）时，stderr 状态行的字节数显示 `?B`（`--out` 仍报落盘文件的精确字节数）。
@@ -201,7 +217,7 @@ $d = "$env:USERPROFILE\.claude\skills\zcurl"; New-Item -ItemType Directory -Forc
 Copy-Item SKILL.md "$d\SKILL.md"
 ```
 
-skill 列表在 agent 会话启动时加载，装完需开新会话；用 `zcurl selftest`（期望 `ALL PASS (3/3)`）确认可用。
+skill 列表在 agent 会话启动时加载，装完需开新会话；用 `zcurl selftest`（期望 `ALL PASS (4/4)`）确认可用。
 
 ## License
 

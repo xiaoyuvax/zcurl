@@ -6,10 +6,10 @@ In one line: **ASCII-only argv; Chinese payloads go through stdin or an environm
 
 ## Download
 
-Single-file `zcurl.exe` (**4.40 MB**, NativeAOT, no runtime dependencies) — drop it on your `PATH`:
+Single-file `zcurl.exe` (**4.43 MB**, NativeAOT, no runtime dependencies) — drop it on your `PATH`:
 
 ```powershell
- Invoke-WebRequest 'https://github.com/xiaoyuvax/zcurl/releases/download/v0.6.0/zcurl.exe' -OutFile .\zcurl.exe
+ Invoke-WebRequest 'https://github.com/xiaoyuvax/zcurl/releases/download/v0.7.0/zcurl.exe' -OutFile .\zcurl.exe
 .\zcurl.exe selftest                        # loopback self-test, never touches the network
 Get-FileHash .\zcurl.exe -Algorithm SHA256  # compare against the SHA256 on the release page
 ```
@@ -40,7 +40,9 @@ zcurl moves those traps **behind a tool boundary**: any non-ASCII argument is re
 
 ```powershell
 dotnet build -c Release                 # compile
-dotnet publish -c Release -r win-x64    # single-file AOT exe → src\zcurl\bin\Release\net10.0\win-x64\publish\zcurl.exe (3.77 MB)
+dotnet publish -c Release -r win-x64    # single-file AOT exe → src\zcurl\bin\Release\net10.0\win-x64\publish\zcurl.exe (4.43 MB)
+# Note: MSBuild's cross-OS check for NativeAOT reads the OS env var (must be Windows_NT on Windows);
+# in a shell without OS set (e.g. some agent sandboxes) publish fails with "Cross-OS native compilation is not supported" — run `set OS=Windows_NT` first
 dotnet test                             # unit tests (pure logic, no network)
 ```
 
@@ -66,7 +68,7 @@ zcurl enc                               stdin → percent-encoded ASCII
 zcurl selftest                          loopback byte-fidelity self-test (no network)
 ```
 
-Options: `--body-file FILE` (body from a file, mutually exclusive with `--body-env`), `--body-env NAME`, `--profile APP` (auto-discover base/key), `--timeout MS`, `--expect CODE` (expected status; match → exit 0), `--base URL`, `--key KEY`, `--key-b KEY`, `--field NAME` (print only that field of a JSON response; dotted paths like `a.b.0.c` work), `-H "Name: Value"` (repeatable), `-q k=v` (repeatable, appends a URL query parameter), `--out FILE`, `-v`, `-h`.
+Options: `--body-file FILE` (body from a file, mutually exclusive with `--body-env`), `--body-env NAME`, `--form SPEC` (multipart field, repeatable, exclusive with body sources, raw mode only), `--profile APP` (auto-discover base/key), `--timeout MS`, `--expect CODE` (expected status; match → exit 0), `--base URL`, `--key KEY`, `--key-b KEY`, `--field NAME` (print only that field of a JSON response; dotted paths like `a.b.0.c` work), `-H "Name: Value"` (repeatable), `-q k=v` (repeatable, appends a URL query parameter), `--out FILE`, `-v`, `-h`.
 Value precedence: explicit flag > `--profile` file > `$ZCURL_*` env var > default. Base URL defaults to `http://127.0.0.1:9090` (`--base` / `ZCURL_BASE`), keys to `ZCURL_KEY` / `ZCURL_KEY_B`.
 `--profile APP` reads `%LOCALAPPDATA%\Puppet.AppAgents\APP.*.json` (newest entry that parses and has a live pid; all dead/invalid → `exit 2` listing why). For large payloads use `--body-file` (`--body-env` is capped at ~32K chars by the Windows environment block).
 
@@ -118,8 +120,22 @@ Values that already contain `%XX` are treated as encoded and are never double-en
 | Chinese JSON from bash | argv becomes GBK | `printf '%s' "$J" \| zcurl ...` |
 | Body containing newlines | `-d` eats them | stdin bytes untouched |
 | Chinese response | must tweak `[Console]::OutputEncoding` | `--out file`, console untouched |
-| File upload / multipart | supported | **not supported** (out of scope for v0.3) |
+| File upload / multipart | supported | `--form 'name=@path'` (repeatable; text fields `name=value`, file fields `name=@path[;type=..;filename=..]`, percent-encode non-ASCII) |
 | `-X` / `-d` / `--noproxy` flags | supported | **rejected** (`exit 2` + hint), so curl habits cannot produce a silently wrong command |
+
+### multipart file upload (`--form`)
+
+Raw mode only, repeatable, exclusive with `--body-env`/`--body-file`:
+
+```bash
+# text field + file field (percent-encode non-ASCII file names/paths first)
+zcurl POST 'http://127.0.0.1:9090/upload' --form 'note=hello' --form 'file=@C:/tmp/a.png;type=image/png'
+zcurl POST 'http://h/upload' --form 'note=%E4%B8%AD%E6%96%87' --form 'file=@%E5%9B%BE.png;filename=renamed.png'
+```
+
+- File bytes are streamed through untouched (never loaded whole into memory); `type` defaults to a guess by extension, `filename` defaults to the path's file name.
+- Do not combine with `-H 'Content-Type: ...'` — zcurl generates the boundary itself.
+- Non-ASCII value / path / filename: percent-encode via `printf '%s' '中文' | zcurl enc` first.
 
 ## Puppet.Core support
 
@@ -157,12 +173,12 @@ printf '{}' | zcurl POST 'http://127.0.0.1:9090/agent/control?name=MainForm&ctrl
 ## Self-test
 
 ```bash
-zcurl selftest    # spins up a loopback server, sends once each via stdin, --body-env and --body-file, compares bytes
+zcurl selftest    # spins up a loopback server, sends once each via stdin, --body-env, --body-file and --form, compares bytes
 ```
 
 ## Known limits
 
-- No file upload / multipart / cookie jar. Proxying is optional (`--proxy` / `--proxy=URL`); the default is direct.
+- No cookie jar. Proxying is optional (`--proxy` / `--proxy=URL`); the default is direct. multipart uploads go through `--form` (see above; percent-encode non-ASCII file names/paths).
 - `--body-env` is bounded by the Windows environment block (~32K chars); use stdin or `--body-file` for larger payloads.
 - A PowerShell string pipe appends `\r\n` and may prepend a BOM; do not use it when you need exact bytes.
 - When a response has no `Content-Length` (chunked), the stderr status line shows `?B` for the byte count (`--out` still reports the exact file size).
@@ -200,7 +216,7 @@ $d = "$env:USERPROFILE\.claude\skills\zcurl"; New-Item -ItemType Directory -Forc
 Copy-Item SKILL.md "$d\SKILL.md"
 ```
 
-Skill lists load at session start — open a new session afterwards. Verify with `zcurl selftest` (`ALL PASS (3/3)` expected).
+Skill lists load at session start — open a new session afterwards. Verify with `zcurl selftest` (`ALL PASS (4/4)` expected).
 
 ## License
 

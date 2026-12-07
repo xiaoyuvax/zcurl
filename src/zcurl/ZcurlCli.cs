@@ -10,6 +10,8 @@ internal sealed class CliOptions
     public readonly List<string> Pos = new();
     public string? BodyEnv;
     public string? BodyFile;                // --body-file <path>，与 BodyEnv 互斥
+    public readonly List<string> Forms = new();   // --form name=value / name=@path[;type=..;filename=..]，与 body 来源互斥
+    public readonly List<string> Form = new();  // --form <spec>：multipart 字段（可重复），原始模式专用
     public string? Profile;                 // --profile <app>：发现档案自动填 base/key
     public string? ProfileBase;             //   装配结果（Program 读档案后回填）
     public string? ProfileKey;
@@ -82,6 +84,7 @@ internal static class ZcurlCli
                     break;
                 case "--body-env":
                 case "--body-file":
+                case "--form":
                 case "--profile":
                 case "--timeout":
                 case "--expect":
@@ -98,6 +101,7 @@ internal static class ZcurlCli
                     {
                         case "--body-env": o.BodyEnv = v; break;
                         case "--body-file": o.BodyFile = v; break;
+                        case "--form": o.Forms.Add(v); break;
                         case "--profile": o.Profile = v; break;
                         case "--timeout":
                             if (!int.TryParse(v, out int ms) || ms <= 0)
@@ -148,6 +152,8 @@ internal static class ZcurlCli
                     break;
             }
         }
+        if (o.Forms.Count > 0 && (o.BodyEnv != null || o.BodyFile != null))
+            o.Fatal = "--form 与 --body-env/--body-file 互斥（multipart 自己就是 body 来源）";
         return o;
     }
 
@@ -164,7 +170,8 @@ internal static class ZcurlCli
 
     // ---------- 铁律 2：body 来源（显式 --body-env/--body-file 互斥且优先于 stdin） ----------
 
-    /// <summary>决定 body 来源。env 与 file 同时给出 → Fatal（显式来源不并存）；file 压过 stdin。</summary>
+    /// <summary>决定 body 来源。env 与 file 同时给出 → Fatal（显式来源不并存）；file 压过 stdin。
+    /// multipart（--form）在 Parse 阶段与 env/file 互斥（见 Parse），不在此判断。</summary>
     public static (BodyKind Kind, string? Fatal) DecideBody(string? bodyEnv, string? bodyFile, bool stdinRedirected)
     {
         if (bodyEnv != null && bodyFile != null)
@@ -356,6 +363,135 @@ internal static class ZcurlCli
         if (args is not null && !Json.IsObject(args))
             throw new FormatException("action 的 body 必须是 JSON 对象，如 {\"folderPath\":\"C:/work\"}");
         return Json.Obj(("args", args), ("callId", Guid.NewGuid().ToString("N")));
+    }
+
+    // ---------- multipart/form-data（--form） ----------
+
+    /// <summary>解析单个 --form 规格。形态：
+    /// name=value（文本字段）｜name=@path（文件字段，path 可百分号编码）
+    /// 文件字段可带 ;type=MIME 与 ;filename=NAME（值可百分号编码；filename 缺省用 path 的文件名）。
+    /// 返回解析结果或错误文案。</summary>
+    public static (string? Name, string? Value, string? FilePath, string? FileType, string? FileName, string? Error)
+        ParseFormSpec(string spec)
+    {
+        int eq = spec.IndexOf('=');
+        if (eq <= 0) return (null, null, null, null, null, $"--form 需要 \"name=value\" 或 \"name=@path\" 形式，收到 {spec}");
+        string name = MaybeDecode(spec[..eq].Trim());
+        if (name.Length == 0) return (null, null, null, null, null, $"--form 字段名不能为空，收到 {spec}");
+
+        string rest = spec[(eq + 1)..];
+        if (rest.StartsWith('@'))
+        {
+            string[] segs = rest[1..].Split(';');
+            string path = MaybeDecode(segs[0].Trim());
+            if (path.Length == 0) return (null, null, null, null, null, $"--form 文件字段路径不能为空，收到 {spec}");
+            string? type = null, fileName = null;
+            foreach (var s in segs.Skip(1))
+            {
+                string seg = s.Trim();
+                if (seg.Length == 0) continue;
+                if (seg.StartsWith("type=", StringComparison.OrdinalIgnoreCase))
+                    type = MaybeDecode(seg["type=".Length..]).Trim();
+                else if (seg.StartsWith("filename=", StringComparison.OrdinalIgnoreCase))
+                    fileName = MaybeDecode(seg["filename=".Length..]).Trim();
+                else
+                    return (null, null, null, null, null, $"--form 文件字段不认识修饰 {seg}（支持 ;type= 与 ;filename=），收到 {spec}");
+            }
+            return (name, null, path, type, fileName, null);
+        }
+
+        if (rest.Length == 0) return (null, null, null, null, null, $"--form 文本字段值不能为空，收到 {spec}");
+        if (rest.Contains(';'))
+            return (null, null, null, null, null, $"--form 文本字段不能带 ;修饰（那是文件字段用的），收到 {spec}");
+        return (name, MaybeDecode(rest).Trim(), null, null, null, null);
+    }
+
+    /// <summary>把 --form 规格展开成表单条目，并按 MIME 换行规则生成 multipart/form-data 字节。
+    /// 纯逻辑（不读盘）：文件条目在写出时以 {Path, Size} 占位，由调用方决定怎么填充。
+    /// boundary 由调用方生成；返回值里的 Boundary 供 Content-Type 用。</summary>
+    public static (string Boundary, List<FormPart> Parts, string? Error) BuildFormParts(
+        IReadOnlyList<string> specs, Func<string, (long Size, string? Error)> statFile)
+    {
+        var parts = new List<FormPart>(specs.Count);
+        var boundary = "----zcurl" + Guid.NewGuid().ToString("N");
+        foreach (var spec in specs)
+        {
+            var (name, value, path, type, fileName, err) = ParseFormSpec(spec);
+            if (err is not null) return (boundary, parts, err);
+            if (path is not null)
+            {
+                var (size, serr) = statFile(path);
+                if (serr is not null) return (boundary, parts, serr);
+                parts.Add(new FormPart(name!, null, path, type ?? GuessContentType(path), fileName ?? Path.GetFileName(path), size));
+            }
+            else
+            {
+                parts.Add(new FormPart(name!, value, null, null, null, 0));
+            }
+        }
+        return (boundary, parts, null);
+    }
+
+    /// <summary>条目：文本（Value 非空）或文件（FilePath 非空）。Size 只在文件条目有意义。</summary>
+    public sealed record FormPart(string Name, string? Value, string? FilePath, string? FileType, string? FileName, long Size);
+
+    /// <summary>常见扩展名 → MIME。未知一律 application/octet-stream。</summary>
+    public static string GuessContentType(string path)
+        => Path.GetExtension(path).ToLowerInvariant() switch
+        {
+            ".txt" or ".log" or ".md" or ".csv" => "text/plain",
+            ".json" => "application/json",
+            ".xml" => "application/xml",
+            ".html" or ".htm" => "text/html",
+            ".png" => "image/png",
+            ".jpg" or ".jpeg" => "image/jpeg",
+            ".gif" => "image/gif",
+            ".webp" => "image/webp",
+            ".bmp" => "image/bmp",
+            ".svg" => "image/svg+xml",
+            ".pdf" => "application/pdf",
+            ".zip" => "application/zip",
+            ".gz" => "application/gzip",
+            ".tar" => "application/x-tar",
+            ".7z" => "application/x-7z-compressed",
+            ".mp3" => "audio/mpeg",
+            ".wav" => "audio/wav",
+            ".mp4" => "video/mp4",
+            ".exe" or ".dll" or ".bin" or ".dat" => "application/octet-stream",
+            _ => "application/octet-stream",
+        };
+
+    /// <summary>单条 part 的头部文本（--boundary 行 + Content-Disposition [+ Content-Type] + 空行）。
+    /// 文件条目头部之后紧跟文件字节，文本条目之后紧跟值字节。</summary>
+    public static string FormPartHeader(FormPart p, string boundary)
+    {
+        var sb = new StringBuilder();
+        sb.Append("--").Append(boundary).Append("\r\n");
+        if (p.Value is not null)
+        {
+            sb.Append("Content-Disposition: form-data; name=\"").Append(p.Name).Append("\"\r\n\r\n");
+        }
+        else
+        {
+            sb.Append("Content-Disposition: form-data; name=\"").Append(p.Name)
+              .Append("\"; filename=\"").Append(p.FileName).Append("\"\r\n");
+            sb.Append("Content-Type: ").Append(p.FileType).Append("\r\n\r\n");
+        }
+        return sb.ToString();
+    }
+
+    /// <summary>完整 multipart body 的字节数 = Σ(part 头 UTF-8 字节 + 文件字节) + 结束边界。文本值按 UTF-8 计。</summary>
+    public static long ComputeFormLength(string boundary, IReadOnlyList<FormPart> parts)
+    {
+        long total = 0;
+        foreach (var p in parts)
+        {
+            total += Encoding.UTF8.GetByteCount(FormPartHeader(p, boundary));
+            if (p.Value is not null) total += Encoding.UTF8.GetByteCount(p.Value);
+            else total += p.Size;
+        }
+        total += Encoding.UTF8.GetByteCount("--" + boundary + "--\r\n");
+        return total;
     }
 
     // ---------- 响应字段提取（--field） ----------
